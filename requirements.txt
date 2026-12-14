@@ -1,3 +1,7 @@
 fastapi
 uvicorn[standard]
+pika
 sqlalchemy>=2.0
+ultralytics
+opencv-python-headless
+requests
