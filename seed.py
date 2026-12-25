@@ -1,4 +1,5 @@
 import csv
+import sys
 from pathlib import Path
 
 from sqlalchemy import insert, select
@@ -28,25 +29,32 @@ def seed(force: bool = False) -> None:
             Base.metadata.drop_all(bind=db.get_bind())
             Base.metadata.create_all(bind=db.get_bind())
         elif db.execute(select(Movie).limit(1)).first():
-            print("Baza już ma dane — pomijam (force=True aby przeładować)")
+            print("Baza już ma dane — pomijam (użyj --force aby przeładować)")
             return
 
+        print("Ładuję movies…")
         _bulk(db, Movie, _rows("movies.csv", lambda r: {
             "movie_id": int(r["movieId"]),
             "title": r["title"],
             "genres": r["genres"],
         }))
+
+        print("Ładuję links…")
         _bulk(db, Link, _rows("links.csv", lambda r: {
             "movie_id": int(r["movieId"]),
             "imdb_id": int(r["imdbId"]) if r["imdbId"] else None,
             "tmdb_id": int(r["tmdbId"]) if r["tmdbId"] else None,
         }))
+
+        print("Ładuję ratings…")
         _bulk(db, Rating, _rows("ratings.csv", lambda r: {
             "user_id": int(r["userId"]),
             "movie_id": int(r["movieId"]),
             "rating": float(r["rating"]),
             "timestamp": int(r["timestamp"]),
         }))
+
+        print("Ładuję tags…")
         _bulk(db, Tag, _rows("tags.csv", lambda r: {
             "user_id": int(r["userId"]),
             "movie_id": int(r["movieId"]),
@@ -64,5 +72,4 @@ def seed(force: bool = False) -> None:
 
 
 if __name__ == "__main__":
-    import sys
     seed(force="--force" in sys.argv)

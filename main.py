@@ -1,12 +1,13 @@
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Response, status
+from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from database import get_db, init_db
-from models import Link, Movie, Rating, Tag
+from models import Link, Movie, Rating, Tag, User
 from schemas import (
     LinkCreate,
     LinkUpdate,
@@ -16,6 +17,15 @@ from schemas import (
     RatingUpdate,
     TagCreate,
     TagUpdate,
+    Token,
+    UserCreate,
+    UserOut,
+)
+from security import (
+    create_access_token,
+    get_current_active_user,
+    hash_password,
+    verify_password,
 )
 
 
@@ -25,9 +35,12 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="MovieLens API – CRUD", lifespan=lifespan)
+app = FastAPI(title="MovieLens API", lifespan=lifespan)
 
 
+# ================================================================
+# SERIALIZERY
+# ================================================================
 def serialize_movie(m: Movie) -> dict:
     return {
         "movieId": m.movie_id,
@@ -37,11 +50,7 @@ def serialize_movie(m: Movie) -> dict:
 
 
 def serialize_link(l: Link) -> dict:
-    return {
-        "movieId": l.movie_id,
-        "imdbId": l.imdb_id,
-        "tmdbId": l.tmdb_id,
-    }
+    return {"movieId": l.movie_id, "imdbId": l.imdb_id, "tmdbId": l.tmdb_id}
 
 
 def serialize_rating(r: Rating) -> dict:
@@ -61,32 +70,75 @@ def serialize_tag(t: Tag) -> dict:
         "timestamp": t.timestamp,
     }
 
+
+# ================================================================
+# AUTH — rejestracja i logowanie
+# ================================================================
+@app.post("/register", response_model=UserOut, status_code=201)
+def register(payload: UserCreate, db: Session = Depends(get_db)):
+    existing = db.query(User).filter(User.username == payload.username).first()
+    if existing:
+        raise HTTPException(status_code=400, detail="Username already taken")
+
+    user = User(
+        username=payload.username,
+        hashed_password=hash_password(payload.password),
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+@app.post("/token", response_model=Token)
+def login_for_access_token(
+    form_data: OAuth2PasswordRequestForm = Depends(),
+    db: Session = Depends(get_db),
+):
+    user = db.query(User).filter(User.username == form_data.username).first()
+    if not user or not verify_password(form_data.password, user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect username or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    access_token = create_access_token(data={"sub": user.username})
+    return {"access_token": access_token, "token_type": "bearer"}
+
+
+# ================================================================
+# READ — listy (publiczne)
+# ================================================================
 @app.get("/movies")
 def list_movies(db: Session = Depends(get_db)):
-    movies = db.execute(select(Movie)).scalars().all()
-    return [serialize_movie(m) for m in movies]
+    return [serialize_movie(m) for m in db.execute(select(Movie)).scalars().all()]
 
 
 @app.get("/links")
 def list_links(db: Session = Depends(get_db)):
-    links = db.execute(select(Link)).scalars().all()
-    return [serialize_link(l) for l in links]
+    return [serialize_link(l) for l in db.execute(select(Link)).scalars().all()]
 
 
 @app.get("/ratings")
 def list_ratings(db: Session = Depends(get_db)):
-    ratings = db.execute(select(Rating)).scalars().all()
-    return [serialize_rating(r) for r in ratings]
+    return [serialize_rating(r) for r in db.execute(select(Rating)).scalars().all()]
 
 
 @app.get("/tags")
 def list_tags(db: Session = Depends(get_db)):
-    tags = db.execute(select(Tag)).scalars().all()
-    return [serialize_tag(t) for t in tags]
+    return [serialize_tag(t) for t in db.execute(select(Tag)).scalars().all()]
 
 
+# ================================================================
+# MOVIES — CRUD
+# ================================================================
 @app.post("/movies", status_code=201)
-def create_movie(payload: MovieCreate, db: Session = Depends(get_db)):
+def create_movie(
+    payload: MovieCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
     if payload.movie_id is None:
         max_id = db.execute(select(func.max(Movie.movie_id))).scalar() or 0
         movie_id = max_id + 1
@@ -116,7 +168,12 @@ def read_movie(movie_id: int, db: Session = Depends(get_db)):
 
 
 @app.put("/movies/{movie_id}")
-def update_movie(movie_id: int, payload: MovieUpdate, db: Session = Depends(get_db)):
+def update_movie(
+    movie_id: int,
+    payload: MovieUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
     movie = db.get(Movie, movie_id)
     if not movie:
         raise HTTPException(status_code=404, detail="Movie not found")
@@ -132,7 +189,11 @@ def update_movie(movie_id: int, payload: MovieUpdate, db: Session = Depends(get_
 
 
 @app.delete("/movies/{movie_id}", status_code=204)
-def delete_movie(movie_id: int, db: Session = Depends(get_db)):
+def delete_movie(
+    movie_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
     movie = db.get(Movie, movie_id)
     if not movie:
         raise HTTPException(status_code=404, detail="Movie not found")
@@ -141,8 +202,15 @@ def delete_movie(movie_id: int, db: Session = Depends(get_db)):
     return Response(status_code=204)
 
 
+# ================================================================
+# LINKS — CRUD
+# ================================================================
 @app.post("/links", status_code=201)
-def create_link(payload: LinkCreate, db: Session = Depends(get_db)):
+def create_link(
+    payload: LinkCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
     if not db.get(Movie, payload.movie_id):
         raise HTTPException(status_code=400, detail="Movie does not exist")
     if db.get(Link, payload.movie_id):
@@ -168,7 +236,12 @@ def read_link(movie_id: int, db: Session = Depends(get_db)):
 
 
 @app.put("/links/{movie_id}")
-def update_link(movie_id: int, payload: LinkUpdate, db: Session = Depends(get_db)):
+def update_link(
+    movie_id: int,
+    payload: LinkUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
     link = db.get(Link, movie_id)
     if not link:
         raise HTTPException(status_code=404, detail="Link not found")
@@ -184,7 +257,11 @@ def update_link(movie_id: int, payload: LinkUpdate, db: Session = Depends(get_db
 
 
 @app.delete("/links/{movie_id}", status_code=204)
-def delete_link(movie_id: int, db: Session = Depends(get_db)):
+def delete_link(
+    movie_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
     link = db.get(Link, movie_id)
     if not link:
         raise HTTPException(status_code=404, detail="Link not found")
@@ -193,8 +270,15 @@ def delete_link(movie_id: int, db: Session = Depends(get_db)):
     return Response(status_code=204)
 
 
+# ================================================================
+# RATINGS — CRUD (klucz: user_id, movie_id, timestamp)
+# ================================================================
 @app.post("/ratings", status_code=201)
-def create_rating(payload: RatingCreate, db: Session = Depends(get_db)):
+def create_rating(
+    payload: RatingCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
     if not db.get(Movie, payload.movie_id):
         raise HTTPException(status_code=400, detail="Movie does not exist")
 
@@ -222,10 +306,10 @@ def read_rating(
     timestamp: int,
     db: Session = Depends(get_db),
 ):
-    rating = db.get(Rating, (user_id, movie_id, timestamp))
-    if not rating:
+    r = db.get(Rating, (user_id, movie_id, timestamp))
+    if not r:
         raise HTTPException(status_code=404, detail="Rating not found")
-    return serialize_rating(rating)
+    return serialize_rating(r)
 
 
 @app.put("/ratings/{user_id}/{movie_id}/{timestamp}")
@@ -235,15 +319,15 @@ def update_rating(
     timestamp: int,
     payload: RatingUpdate,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
 ):
-    rating = db.get(Rating, (user_id, movie_id, timestamp))
-    if not rating:
+    r = db.get(Rating, (user_id, movie_id, timestamp))
+    if not r:
         raise HTTPException(status_code=404, detail="Rating not found")
-
-    rating.rating = payload.rating
+    r.rating = payload.rating
     db.commit()
-    db.refresh(rating)
-    return serialize_rating(rating)
+    db.refresh(r)
+    return serialize_rating(r)
 
 
 @app.delete("/ratings/{user_id}/{movie_id}/{timestamp}", status_code=204)
@@ -252,17 +336,25 @@ def delete_rating(
     movie_id: int,
     timestamp: int,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
 ):
-    rating = db.get(Rating, (user_id, movie_id, timestamp))
-    if not rating:
+    r = db.get(Rating, (user_id, movie_id, timestamp))
+    if not r:
         raise HTTPException(status_code=404, detail="Rating not found")
-    db.delete(rating)
+    db.delete(r)
     db.commit()
     return Response(status_code=204)
 
 
+# ================================================================
+# TAGS — CRUD (klucz: user_id, movie_id, tag, timestamp)
+# ================================================================
 @app.post("/tags", status_code=201)
-def create_tag(payload: TagCreate, db: Session = Depends(get_db)):
+def create_tag(
+    payload: TagCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
     if not db.get(Movie, payload.movie_id):
         raise HTTPException(status_code=400, detail="Movie does not exist")
 
@@ -291,10 +383,10 @@ def read_tag(
     timestamp: int,
     db: Session = Depends(get_db),
 ):
-    record = db.get(Tag, (user_id, movie_id, tag, timestamp))
-    if not record:
+    t = db.get(Tag, (user_id, movie_id, tag, timestamp))
+    if not t:
         raise HTTPException(status_code=404, detail="Tag not found")
-    return serialize_tag(record)
+    return serialize_tag(t)
 
 
 @app.put("/tags/{user_id}/{movie_id}/{tag}/{timestamp}")
@@ -305,21 +397,21 @@ def update_tag(
     timestamp: int,
     payload: TagUpdate,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
 ):
-    record = db.get(Tag, (user_id, movie_id, tag, timestamp))
-    if not record:
+    t = db.get(Tag, (user_id, movie_id, tag, timestamp))
+    if not t:
         raise HTTPException(status_code=404, detail="Tag not found")
 
-    new_tag = payload.tag if payload.tag is not None else record.tag
-    new_ts = payload.timestamp if payload.timestamp is not None else record.timestamp
+    new_tag = payload.tag if payload.tag is not None else t.tag
+    new_ts = payload.timestamp if payload.timestamp is not None else t.timestamp
 
-    if new_tag != record.tag or new_ts != record.timestamp:
+    if new_tag != t.tag or new_ts != t.timestamp:
         new_key = (user_id, movie_id, new_tag, new_ts)
         if db.get(Tag, new_key):
             raise HTTPException(status_code=400, detail="Tag already exists")
 
-    if new_tag != record.tag or new_ts != record.timestamp:
-        db.delete(record)
+        db.delete(t)
         new_record = Tag(
             user_id=user_id,
             movie_id=movie_id,
@@ -332,8 +424,8 @@ def update_tag(
         return serialize_tag(new_record)
 
     db.commit()
-    db.refresh(record)
-    return serialize_tag(record)
+    db.refresh(t)
+    return serialize_tag(t)
 
 
 @app.delete("/tags/{user_id}/{movie_id}/{tag}/{timestamp}", status_code=204)
@@ -343,10 +435,11 @@ def delete_tag(
     tag: str,
     timestamp: int,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
 ):
-    record = db.get(Tag, (user_id, movie_id, tag, timestamp))
-    if not record:
+    t = db.get(Tag, (user_id, movie_id, tag, timestamp))
+    if not t:
         raise HTTPException(status_code=404, detail="Tag not found")
-    db.delete(record)
+    db.delete(t)
     db.commit()
     return Response(status_code=204)
