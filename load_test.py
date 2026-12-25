@@ -4,7 +4,7 @@ import time
 import requests
 
 API_URL = "http://localhost:8000/analyze_img"
-IMAGE_URL = "https://example.com/people.jpg"   # podmień na realny URL
+IMAGE_URL = "https://cdn.galleries.smcloud.net/thumbs/gf-o5Hh-cdBx-xdMB_ludzie-praca-odpoczynek-9-j.webp"
 
 
 def send_request():
